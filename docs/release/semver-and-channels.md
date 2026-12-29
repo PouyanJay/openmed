@@ -37,6 +37,13 @@ maintenance branch, and the
 [security policy](https://github.com/maziyarpanahi/openmed/blob/master/SECURITY.md)
 for security reporting and supported-version guidance.
 
+OpenMed 6.0 raises the library's minimum supported Python version to 3.12.
+On Python 3.11, importing OpenMed emits a `FutureWarning` ahead of that change.
+If you cannot upgrade Python, pin `openmed==4.3.*` for Python 3.11 support on
+the 4.3 LTS line. See the [4.3 LTS backport policy](lts-backport-policy.md)
+for the maintenance window. The warning can be filtered using Python's
+standard warning filters.
+
 Nightly builds use PEP 440 development releases such as `1.9.0.devN`.
 Release candidates such as `1.9.0rc1` are reserved for pre-stable cuts.
 

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Deprecated
+
+- Warn Python 3.11 users at import that OpenMed 6.0 requires Python 3.12 or
+  later, and point those staying on Python 3.11 to the 4.3 LTS line (#4956).
+
 ## [4.3.0] - 2026-12-29
 
 OpenMed 4.3 is the long-term-support line for regulated deployments that pin

@@ -1,0 +1,109 @@
+name: Fork contribution validation
+
+on:
+  push:
+    branches: ['validation/openmed-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contribution-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Full suite and isolation
+    if: github.repository == 'PouyanJay/openmed' && github.actor == 'PouyanJay'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - name: Fetch the candidate and validation commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and check out the exact candidate
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r wrapper candidate extra <<< "$(git rev-list --parents -n 1 "$GITHUB_SHA")"
+          test "$wrapper" = "$GITHUB_SHA"
+          test -n "$candidate"
+          test -z "$extra"
+          test "$(git diff --name-only "$candidate" "$wrapper")" = ".github/workflows/fork-contribution-validation.yml"
+          git checkout --detach "$candidate"
+          test "$(git rev-parse HEAD)" = "$candidate"
+          printf 'sha=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          printf 'Validated candidate: \`%s\`\n' "$candidate" >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - name: Set up locked dependency tooling
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990
+        with:
+          version: '0.11.28'
+      - name: Install locked validation dependencies
+        run: uv sync --frozen --extra dev --extra docs --python 3.11
+      - name: Prepare the repository's isolated container fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctx="$(mktemp -d "$RUNNER_TEMP/airgap-image.XXXXXX")"
+          uv export --frozen --no-emit-project --no-dev --format requirements-txt --output-file "$ctx/locked.txt"
+          cat > "$ctx/Dockerfile" <<'DOCKERFILE'
+          FROM python:3.11-slim@sha256:be1575ed968de893bd54f4c56315ff7c4736ce522c1bca08fd521731aafc0d76
+          COPY locked.txt /tmp/locked.txt
+          RUN python -m pip install --disable-pip-version-check --no-cache-dir --require-hashes -r /tmp/locked.txt
+          DOCKERFILE
+          image="openmed-validation:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --pull --tag "$image" "$ctx"
+          printf 'OPENMED_NO_EGRESS_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+      - name: Require the exact air-gap rehearsal to pass without skipping
+        shell: bash
+        run: |
+          set -euo pipefail
+          rpt="$RUNNER_TEMP/isolation.xml"
+          uv run --no-sync pytest -q \
+            tests/integration/test_airgap_rehearsal.py::test_lifecycle_rehearsal_runs_inside_the_os_no_egress_boundary \
+            --junitxml="$rpt"
+          uv run --no-sync python - "$rpt" <<'PY'
+          import sys
+          from xml.etree import ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          name = "test_lifecycle_rehearsal_runs_inside_the_os_no_egress_boundary"
+          if len(cases) != 1 or cases[0].get("name") != name:
+              raise SystemExit("The required isolation case did not run exactly once")
+          if any(cases[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+              raise SystemExit("The required isolation case did not pass")
+          PY
+      - name: Run repository policy, lint, format and documentation checks
+        if: github.ref_name != 'validation/openmed-smoke'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(git merge-base HEAD refs/remotes/origin/master)
+          test -n "$base"
+          uv run --no-sync python scripts/release/check_repo_policy.py --commits "$base" HEAD
+          make lint
+          make format-check
+          make docs-build
+      - name: Run the full test suite
+        if: github.ref_name != 'validation/openmed-smoke'
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync pytest tests/ -n 2 --tb=line --show-capture=no --color=no --code-highlight=no -ra \
+            --junitxml="$RUNNER_TEMP/full-suite.xml"
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: openmed-validation-results
+          path: |
+            ${{ runner.temp }}/isolation.xml
+            ${{ runner.temp }}/full-suite.xml
+          if-no-files-found: ignore
+          retention-days: 7

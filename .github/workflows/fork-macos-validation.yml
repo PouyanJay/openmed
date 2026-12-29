@@ -1,0 +1,225 @@
+name: Fork macOS validation
+
+on:
+  push:
+    branches: ['validation/openmed-macos-*']
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-compatibility:
+    # Bounded core contracts and installed artifacts on every advertised lane.
+    # Model/runtime qualification remains separate; no weights are downloaded.
+    if: github.repository == 'PouyanJay/openmed' && github.actor == 'PouyanJay'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      # Pull requests cover both ends of the supported Python range on Linux
+      # and the newest interpreter on Windows and macOS. Pushes to the default
+      # branches, and pull requests labelled `full-ci`, run all 15 combinations.
+      matrix:
+        include:
+          - os: macos-latest
+            python-version: '3.15'
+    env:
+      OPENMED_OFFLINE: "1"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_DATASETS_OFFLINE: "1"
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify exact tested candidate
+      shell: bash
+      run: |
+        set -euo pipefail
+        read -r wrapper candidate extra <<< "$(git rev-list --parents -n 1 "$GITHUB_SHA")"
+        test "$wrapper" = "$GITHUB_SHA"
+        test -n "$candidate"
+        test -z "$extra"
+        test "$(git diff --name-only "$candidate" "$wrapper")" = ".github/workflows/fork-macos-validation.yml"
+        git checkout --detach "$candidate"
+        test "$(git rev-parse HEAD)" = "$candidate"
+        printf 'Candidate: %s\n' "$candidate"
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      with:
+        python-version: ${{ matrix.python-version }}
+    - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      with:
+        version: "0.11.28"
+        enable-cache: true
+        cache-dependency-glob: |
+          pyproject.toml
+          uv.lock
+    - name: Prepare frozen test and package dependencies
+      shell: bash
+      run: |
+        uv sync --frozen --extra dev --python "${{ matrix.python-version }}"
+        uv export --frozen --no-hashes --no-emit-project --extra cli --extra service --extra mcp --extra federated --output-file "$RUNNER_TEMP/compat-constraints.txt"
+    - name: Core privacy and platform contracts
+      run: >-
+        uv run --frozen pytest -q --timeout=120 --timeout-method=thread
+        tests/unit/install/test_smoke_check.py
+        tests/unit/release/test_release_budget_workflow.py
+        tests/unit/service/test_brief_surfaces.py
+        tests/unit/clinical/test_temporal_normalizer.py
+        tests/unit/clinical/test_journey_contracts.py
+        tests/unit/clinical/test_clinical_timeline_evidence.py
+        tests/unit/ner/test_infer.py
+        tests/unit/test_no_raw_text_logging.py
+    - name: Build wheel and source distribution
+      shell: bash
+      run: uv build --out-dir "$RUNNER_TEMP/compat-dist"
+    - name: Verify clean core, adapter and federated installs plus negative controls
+      shell: bash
+      run: >-
+        python scripts/install/smoke_check.py
+        --artifacts "$RUNNER_TEMP/compat-dist"
+        --constraints "$RUNNER_TEMP/compat-constraints.txt"
+        --report sdk-compatibility.json
+    - name: Upload value-free compatibility evidence
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: sdk-compatibility-${{ matrix.os }}-${{ matrix.python-version }}
+        path: sdk-compatibility.json
+        if-no-files-found: warn
+
+  test:
+    if: github.repository == 'PouyanJay/openmed' && github.actor == 'PouyanJay'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      # Pull requests run the fast tier (everything except `slow` and `fuzz`)
+      # on Linux at both ends of the supported range, plus the portability
+      # checks on Windows and macOS. Pushes to the default branches, and pull
+      # requests labelled `full-ci`, run the full suite on every platform.
+      matrix:
+        include:
+          - os: macos-latest
+            python-version: '3.12'
+            tier: portability
+            coverage: false
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify exact tested candidate
+      shell: bash
+      run: |
+        set -euo pipefail
+        read -r wrapper candidate extra <<< "$(git rev-list --parents -n 1 "$GITHUB_SHA")"
+        test "$wrapper" = "$GITHUB_SHA"
+        test -n "$candidate"
+        test -z "$extra"
+        test "$(git diff --name-only "$candidate" "$wrapper")" = ".github/workflows/fork-macos-validation.yml"
+        git checkout --detach "$candidate"
+        test "$(git rev-parse HEAD)" = "$candidate"
+        printf 'Candidate: %s\n' "$candidate"
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      with:
+        version: "0.11.28"
+        enable-cache: true
+        cache-dependency-glob: |
+          pyproject.toml
+          uv.lock
+
+    - name: Install dependencies
+      run: |
+        uv sync --frozen --extra dev --python ${{ matrix.python-version }}
+
+    - name: Validate model manifest schema
+      run: |
+        uv run python -m scripts.manifest.validate_manifest
+
+    - name: Trust-CI no-raw-PHI logging guard
+      run: |
+        uv run pytest tests/unit/test_no_raw_text_logging.py -q
+
+    - name: Verify secure image dependency selection
+      run: >-
+        uv run --frozen python -c
+        "from importlib.metadata import version;
+        assert int(version('Pillow').split('.')[0]) >= 13"
+
+    - name: Portability regression checks
+      if: matrix.tier == 'portability'
+      timeout-minutes: 15
+      run: >-
+        uv run --frozen pytest -q -n auto --tb=short --show-capture=no
+        tests/unit/test_utils.py
+        tests/unit/structured/registry/test_naaccr.py
+        tests/unit/release/test_agent_release_candidate.py
+        tests/unit/service/test_workflow_routes.py
+        tests/unit/test_doctests.py
+        tests/unit/cli/test_clinical_cli.py
+        tests/unit/cli/test_clinical_review_cli.py
+        tests/unit/cli/test_multimodal_preflight.py
+        tests/unit/clinical/test_multilingual_brief.py
+        tests/unit/clinical/test_summarize_backends.py
+        tests/unit/clinical/test_brief_parity.py
+        tests/unit/clinical/grounding/test_ground_facade.py
+        tests/unit/multimodal/test_apple_speech_contract.py
+        tests/unit/multimodal/test_transcript_language.py
+        tests/unit/agent/permissions/test_access_events.py
+        tests/unit/agent/workflows/test_journal_retirement.py
+        tests/integration/test_clinical_cli_offline.py
+        tests/integration/test_clinical_workflow_examples.py
+        tests/integration/test_clinical_review_cli.py
+        tests/integration/test_multilingual_clinical_brief.py
+        tests/integration/test_governed_mcp_offline.py
+        tests/integration/test_dqd_adapter.py
+        tests/integration/agent/test_access_event_log.py
+        tests/integration/training/test_federated_round_chaos.py
+        tests/fuzz/test_format_parsers_fuzz.py
+
+    - name: Test with pytest
+      if: matrix.tier != 'portability'
+      # Leave bounded completion time for the full Windows suite and coverage.
+      timeout-minutes: 40
+      shell: bash
+      env:
+        TIER_MARKERS: ${{ matrix.tier == 'fast' && 'not slow and not fuzz' || '' }}
+        COVERAGE_ARGS: ${{ matrix.coverage && '--cov=openmed --cov-report=xml --cov-report=term-missing' || '' }}
+      run: >-
+        uv run --frozen python -c
+        "import faulthandler, pytest; diagnostics = type('CiSummaryDiagnostics', (), {'pytest_sessionfinish': lambda self, session, exitstatus: faulthandler.dump_traceback_later(120, repeat=True)})(); raise SystemExit(pytest.main(plugins=[diagnostics]))"
+        -n auto
+        -m "$TIER_MARKERS"
+        $COVERAGE_ARGS
+        --tb=line --show-capture=no --color=no --code-highlight=no -ra
+        --junitxml=pytest-results.xml
+
+    - name: Upload test diagnostics
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      with:
+        name: pytest-${{ matrix.os }}-py${{ matrix.python-version }}-${{ github.run_attempt }}
+        path: |
+          pytest-results.xml
+          coverage.xml
+        if-no-files-found: warn
+
+    - name: Upload coverage to Codecov
+      if: matrix.coverage
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+      with:
+        files: ./coverage.xml
+        flags: unittests
+        name: codecov-umbrella
+        fail_ci_if_error: false
+

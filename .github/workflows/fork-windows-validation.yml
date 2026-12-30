@@ -1,0 +1,109 @@
+name: Fork Windows portability validation
+
+on:
+  push:
+    branches: ['validation/openmed-windows-*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.repository == 'PouyanJay/openmed' && github.actor == 'PouyanJay'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      # Pull requests run the fast tier (everything except `slow` and `fuzz`)
+      # on Linux at both ends of the supported range, plus the portability
+      # checks on Windows and macOS. Pushes to the default branches, and pull
+      # requests labelled `full-ci`, run the full suite on every platform.
+      matrix:
+        include:
+          - os: windows-latest
+            python-version: '3.12'
+            tier: portability
+            coverage: false
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify exact tested candidate
+      shell: bash
+      run: |
+        set -euo pipefail
+        read -r wrapper candidate extra <<< "$(git rev-list --parents -n 1 "$GITHUB_SHA")"
+        test "$wrapper" = "$GITHUB_SHA"
+        test -n "$candidate"
+        test -z "$extra"
+        test "$(git diff --name-only "$candidate" "$wrapper")" = ".github/workflows/fork-windows-validation.yml"
+        git checkout --detach "$candidate"
+        test "$(git rev-parse HEAD)" = "$candidate"
+        printf 'Candidate: %s\n' "$candidate"
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      with:
+        version: "0.11.28"
+        enable-cache: true
+        cache-dependency-glob: |
+          pyproject.toml
+          uv.lock
+
+    - name: Install dependencies
+      run: |
+        uv sync --frozen --extra dev --python ${{ matrix.python-version }}
+
+    - name: Validate model manifest schema
+      run: |
+        uv run python -m scripts.manifest.validate_manifest
+
+    - name: Trust-CI no-raw-PHI logging guard
+      run: |
+        uv run pytest tests/unit/test_no_raw_text_logging.py -q
+
+    - name: Verify secure image dependency selection
+      run: >-
+        uv run --frozen python -c
+        "from importlib.metadata import version;
+        assert int(version('Pillow').split('.')[0]) >= 13"
+
+    - name: Portability regression checks
+      if: matrix.tier == 'portability'
+      timeout-minutes: 15
+      run: >-
+        uv run --frozen pytest -q -n auto --tb=short --show-capture=no
+        tests/unit/test_utils.py
+        tests/unit/structured/registry/test_naaccr.py
+        tests/unit/release/test_agent_release_candidate.py
+        tests/unit/service/test_workflow_routes.py
+        tests/unit/test_doctests.py
+        tests/unit/cli/test_clinical_cli.py
+        tests/unit/cli/test_clinical_review_cli.py
+        tests/unit/cli/test_multimodal_preflight.py
+        tests/unit/clinical/test_multilingual_brief.py
+        tests/unit/clinical/test_summarize_backends.py
+        tests/unit/clinical/test_brief_parity.py
+        tests/unit/clinical/grounding/test_ground_facade.py
+        tests/unit/multimodal/test_apple_speech_contract.py
+        tests/unit/multimodal/test_transcript_language.py
+        tests/unit/agent/permissions/test_access_events.py
+        tests/unit/agent/workflows/test_journal_retirement.py
+        tests/integration/test_clinical_cli_offline.py
+        tests/integration/test_clinical_workflow_examples.py
+        tests/integration/test_clinical_review_cli.py
+        tests/integration/test_multilingual_clinical_brief.py
+        tests/integration/test_governed_mcp_offline.py
+        tests/integration/test_dqd_adapter.py
+        tests/integration/agent/test_access_event_log.py
+        tests/integration/training/test_federated_round_chaos.py
+        tests/fuzz/test_format_parsers_fuzz.py
+
+

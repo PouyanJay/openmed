@@ -1,0 +1,30 @@
+name: LTS backport provenance
+
+on:
+  pull_request:
+    branches: ['release/v*']
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lts-backport:
+    # Only the planned 6.2 maintenance line uses this new gate. The existing
+    # 4.3 workflow and all other release branch policies remain unchanged.
+    if: github.event.pull_request.base.ref == 'release/v6.2'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.11"
+      - name: Check incoming LTS backport provenance
+        run: python scripts/release/check_lts_backport.py --event-file "$GITHUB_EVENT_PATH"

@@ -65,3 +65,33 @@ line. LTS users install `npm install openmed@maintenance-4.3`, or pin
 Stream A model releases follow their own promotion gates and cadence.
 See [release streams and channels](semver-and-channels.md#channels) and the
 [release gates](semver-and-channels.md#release-gates).
+
+## Planned 6.2 provenance gate
+
+Pull requests targeting `release/v6.2` run a separate **LTS backport
+provenance** CI check alongside the normal repository policy. The check
+reads the full local Git history and requires every incoming commit to
+carry the canonical `git cherry-pick -x` source trailer with its full
+commit ID reachable from upstream `master`.
+
+The maintainer may explicitly apply the `lts-only` PR label for a fix to
+code that exists only on the maintenance line. This exception bypasses
+only the provenance check; the normal eligibility review, compatibility
+checks, regression tests, and release gates still apply. Adding or
+removing that label re-evaluates the check. Maintainers configure any
+label and associated branch rules; the checkout and checker do not
+create or change labels.
+
+To check a proposed backport in a full, up-to-date local checkout:
+
+```sh
+python scripts/release/check_lts_backport.py \
+  --base refs/remotes/origin/release/v6.2 --head HEAD
+```
+
+Use `--lts-only` only to reproduce an explicitly approved exception
+locally. The check proves that the **declared source** is a commit on
+master, not that it is eligible or that an adapted cherry-pick has an
+identical patch. The existing 4.3 process is unchanged. Later maintenance
+lines can opt into this gate by updating the workflow's branch condition
+and the checker's supported target.

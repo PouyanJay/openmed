@@ -1,0 +1,455 @@
+name: Fork dependency and contribution validation
+
+on:
+  push:
+    branches: ['validation/openmed-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contribution-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: openmed:ci
+  VULN_SCAN_SEVERITY_THRESHOLD: ${{ github.event.inputs.severity-threshold || 'HIGH' }}
+
+jobs:
+  validate:
+    name: Full suite and isolation
+    if: github.repository == 'PouyanJay/openmed' && github.actor == 'PouyanJay'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - name: Fetch the candidate and validation commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and check out the exact candidate
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r wrapper candidate extra <<< "$(git rev-list --parents -n 1 "$GITHUB_SHA")"
+          test "$wrapper" = "$GITHUB_SHA"
+          test -n "$candidate"
+          test -z "$extra"
+          test "$(git diff --name-only "$candidate" "$wrapper")" = ".github/workflows/fork-contribution-validation.yml"
+          git checkout --detach "$candidate"
+          test "$(git rev-parse HEAD)" = "$candidate"
+          printf 'sha=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          printf 'Validated candidate: \`%s\`\n' "$candidate" >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - name: Set up locked dependency tooling
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990
+        with:
+          version: '0.11.28'
+      - name: Install locked validation dependencies
+        run: uv sync --frozen --extra dev --extra docs --python 3.11
+      - name: Prepare the repository's isolated container fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctx="$(mktemp -d "$RUNNER_TEMP/airgap-image.XXXXXX")"
+          uv export --frozen --no-emit-project --no-dev --extra service --format requirements-txt --output-file "$ctx/locked.txt"
+          cat > "$ctx/Dockerfile" <<'DOCKERFILE'
+          FROM python:3.11-slim@sha256:be1575ed968de893bd54f4c56315ff7c4736ce522c1bca08fd521731aafc0d76
+          COPY locked.txt /tmp/locked.txt
+          RUN python -m pip install --disable-pip-version-check --no-cache-dir --require-hashes -r /tmp/locked.txt
+          DOCKERFILE
+          image="openmed-validation:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --pull --tag "$image" "$ctx"
+          printf 'OPENMED_NO_EGRESS_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+      - name: Require the exact air-gap rehearsal to pass without skipping
+        shell: bash
+        run: |
+          set -euo pipefail
+          rpt="$RUNNER_TEMP/isolation.xml"
+          uv run --no-sync pytest -q \
+            tests/integration/test_airgap_rehearsal.py::test_lifecycle_rehearsal_runs_inside_the_os_no_egress_boundary \
+            --junitxml="$rpt"
+          uv run --no-sync python - "$rpt" <<'PY'
+          import sys
+          from xml.etree import ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          name = "test_lifecycle_rehearsal_runs_inside_the_os_no_egress_boundary"
+          if len(cases) != 1 or cases[0].get("name") != name:
+              raise SystemExit("The required isolation case did not run exactly once")
+          if any(cases[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+              raise SystemExit("The required isolation case did not pass")
+          PY
+      - name: Require the exact no-egress service workflow to pass without skipping
+        shell: bash
+        run: |
+          set -euo pipefail
+          rpt="$RUNNER_TEMP/service-no-egress.xml"
+          uv run --no-sync pytest -q tests/integration/test_service_no_egress.py --junitxml="$rpt"
+          uv run --no-sync python - "$rpt" <<'PY'
+          import sys
+          from xml.etree import ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          expected = {
+              "test_cached_workflow_succeeds_with_only_loopback",
+              "test_every_egress_negative_control_is_blocked",
+              "test_cross_surface_results_agree",
+              "test_attestation_is_deterministic_apart_from_declared_fields",
+          }
+          observed = {case.get("name") for case in cases if not any(
+              case.find(tag) is not None for tag in ("skipped", "failure", "error")
+          )}
+          if not expected <= observed:
+              raise SystemExit("The required service isolation cases did not pass")
+          PY
+      - name: Run repository policy, lint and format checks
+        if: ${{ !startsWith(github.ref_name, 'validation/openmed-smoke') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(git merge-base HEAD refs/remotes/origin/master)
+          test -n "$base"
+          uv run --no-sync python scripts/release/check_repo_policy.py --commits "$base" HEAD
+          make lint
+          make format-check
+      - name: Assert built distributions contain no restricted vocabulary data
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/openmed-wheel"
+          uv build --sdist --out-dir "$RUNNER_TEMP/openmed-sdist"
+          python scripts/release/check_license_policy.py \
+            --wheel "$RUNNER_TEMP"/openmed-wheel/*.whl \
+            --sdist "$RUNNER_TEMP"/openmed-sdist/*.tar.gz
+
+      - name: Run the full test suite
+        if: ${{ !startsWith(github.ref_name, 'validation/openmed-smoke') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync pytest tests/ -n 2 --tb=line --show-capture=no --color=no --code-highlight=no -ra \
+            --junitxml="$RUNNER_TEMP/full-suite.xml"
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: openmed-validation-results
+          path: |
+            ${{ runner.temp }}/isolation.xml
+            ${{ runner.temp }}/service-no-egress.xml
+            ${{ runner.temp }}/full-suite.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  docs:
+    name: Documentation build
+    if: github.repository == 'PouyanJay/openmed' && github.actor == 'PouyanJay' && !startsWith(github.ref_name, 'validation/openmed-smoke')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Fetch the candidate and validation commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify and check out the exact candidate
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r wrapper candidate extra <<< "$(git rev-list --parents -n 1 "$GITHUB_SHA")"
+          test "$wrapper" = "$GITHUB_SHA"
+          test -n "$candidate"
+          test -z "$extra"
+          test "$(git diff --name-only "$candidate" "$wrapper")" = ".github/workflows/fork-contribution-validation.yml"
+          git checkout --detach "$candidate"
+          test "$(git rev-parse HEAD)" = "$candidate"
+          printf 'sha=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          printf 'Validated candidate: \`%s\`\n' "$candidate" >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - name: Set up locked dependency tooling
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990
+        with:
+          version: '0.11.28'
+      - name: Install locked validation dependencies
+        run: uv sync --frozen --extra dev --extra docs --python 3.11
+      - name: Run the complete documentation and brand checks
+        env:
+          PYTHONUNBUFFERED: '1'
+        run: make docs-build
+
+  vulnerability-scan:
+    name: Scan image and lockfile
+    if: github.repository == 'PouyanJay/openmed' && github.actor == 'PouyanJay'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: '715e593cedcf8af7ee7de76b6025035c85b7d6d8'
+          persist-credentials: false
+
+      - name: Verify candidate commit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '715e593cedcf8af7ee7de76b6025035c85b7d6d8'
+          git rev-parse HEAD
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Install runtime dependencies for gate
+        run: |
+          uv sync --frozen --python 3.11
+
+      - name: Set up Trivy
+        uses: ./.github/actions/setup-trivy
+
+      - name: Build service image
+        run: |
+          docker build --pull -t "$IMAGE_NAME" .
+
+      - name: Verify gate rejects seeded high severity finding
+        run: |
+          mkdir -p vulnerability-reports
+          set +e
+          uv run --no-sync python scripts/security/vulnerability_scan_gate.py \
+            --report tests/fixtures/security/trivy-high-vulnerability.json \
+            --allowlist deploy/security/cve-allowlist.yaml \
+            --output vulnerability-reports/seeded-high-summary.json
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "::error title=Seeded vulnerability did not fail::Expected the vulnerability gate to reject a HIGH finding above threshold."
+            exit 1
+          fi
+
+      - name: Verify active waiver suppresses seeded finding
+        run: |
+          jq 'del(.Results[].Vulnerabilities[].FixedVersion)' \
+            tests/fixtures/security/trivy-high-vulnerability.json \
+            > "$RUNNER_TEMP/trivy-high-without-fix.json"
+          cat > "$RUNNER_TEMP/cve-allowlist-seeded.yaml" <<'YAML'
+          version: 1
+          policy:
+            default_threshold: HIGH
+          allowlist:
+            - id: CVE-2026-99999
+              package: openssl
+              expires: 2099-12-31
+              reason: Synthetic waiver used only to prove active waivers suppress matching seeded findings.
+          YAML
+          uv run --no-sync python scripts/security/vulnerability_scan_gate.py \
+            --report "$RUNNER_TEMP/trivy-high-without-fix.json" \
+            --allowlist "$RUNNER_TEMP/cve-allowlist-seeded.yaml" \
+            --output vulnerability-reports/seeded-allowlisted-summary.json
+
+      - name: Scan service image
+        run: |
+          trivy image \
+            --scanners vuln \
+            --pkg-types os,library \
+            --format json \
+            --output vulnerability-reports/trivy-image.json \
+            "$IMAGE_NAME"
+
+      - name: Scan dependency lockfile
+        run: |
+          trivy fs \
+            --scanners vuln \
+            --pkg-types library \
+            --format json \
+            --output vulnerability-reports/trivy-lockfile.json \
+            uv.lock
+
+      - name: Enforce vulnerability gate
+        run: |
+          uv run --no-sync python scripts/security/vulnerability_scan_gate.py \
+            --report vulnerability-reports/trivy-image.json \
+            --report vulnerability-reports/trivy-lockfile.json \
+            --lock-report vulnerability-reports/trivy-lockfile.json \
+            --lockfile uv.lock \
+            --review-extra-only nltk=nltk \
+            --review-extra-only orjson=orjson \
+            --allowlist deploy/security/cve-allowlist.yaml \
+            --output vulnerability-reports/vulnerability-scan-summary.json
+
+      - name: Generate SARIF reports
+        if: always()
+        run: |
+          mkdir -p vulnerability-reports
+          trivy image \
+            --scanners vuln \
+            --pkg-types os,library \
+            --format sarif \
+            --output vulnerability-reports/trivy-image.sarif \
+            "$IMAGE_NAME" || true
+          trivy fs \
+            --scanners vuln \
+            --pkg-types library \
+            --format sarif \
+            --output vulnerability-reports/trivy-lockfile.sarif \
+            uv.lock || true
+
+      - name: Upload vulnerability findings
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: vulnerability-scan-reports
+          path: vulnerability-reports/
+
+  kit-lockfile-scan:
+    name: Scan OpenMedKit lockfiles
+    if: github.repository == 'PouyanJay/openmed' && github.actor == 'PouyanJay'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: '715e593cedcf8af7ee7de76b6025035c85b7d6d8'
+          persist-credentials: false
+
+      - name: Verify candidate commit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '715e593cedcf8af7ee7de76b6025035c85b7d6d8'
+          git rev-parse HEAD
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Install runtime dependencies for gate
+        run: |
+          uv sync --frozen --python 3.11
+
+      - name: Set up Trivy
+        uses: ./.github/actions/setup-trivy
+
+      - name: Verify kit scan rejects seeded vulnerable lockfiles
+        run: |
+          # The seeded lockfiles live outside every real scan path under names
+          # no scanner recognizes; they get lockfile names only in a temp copy.
+          seeded="$RUNNER_TEMP/seeded-kit-lockfiles"
+          mkdir -p "$seeded/npm" "$seeded/gradle-source/app" kit-lockfile-reports
+          cp tests/fixtures/security/kit-lockfiles/seeded-npm-package-lock.json \
+            "$seeded/npm/package-lock.json"
+          cp tests/fixtures/security/kit-lockfiles/seeded-gradle-lockfile.txt \
+            "$seeded/gradle-source/app/gradle.lockfile"
+          uv run --no-sync python scripts/security/gradle_lockfile_view.py \
+            --source "$seeded/gradle-source" \
+            --output "$seeded/gradle"
+          for surface in npm gradle; do
+            trivy fs \
+              --scanners vuln \
+              --pkg-types library \
+              --format json \
+              --output "$seeded/trivy-$surface.json" \
+              "$seeded/$surface"
+          done
+          summary=kit-lockfile-reports/seeded-kit-lockfile-summary.json
+          set +e
+          uv run --no-sync python scripts/security/vulnerability_scan_gate.py \
+            --report "$seeded/trivy-npm.json" \
+            --report "$seeded/trivy-gradle.json" \
+            --allowlist deploy/security/cve-allowlist.yaml \
+            --output "$summary"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "::error title=Seeded kit lockfile did not fail::Expected the gate to reject the seeded npm and Gradle lockfiles."
+            exit 1
+          fi
+          for package in lodash org.apache.logging.log4j:log4j-core; do
+            if ! jq -e --arg package "$package" \
+              'any(.blocking_findings[]; .package == $package and .source_kind == "filesystem")' \
+              "$summary" > /dev/null; then
+              echo "::error title=Seeded kit finding missing::The gate did not block the seeded $package entry."
+              exit 1
+            fi
+          done
+          if jq -e 'any(.findings[]; .package == "com.google.guava:guava")' "$summary" > /dev/null; then
+            echo "::error title=Test-only entry scanned::The release runtime view kept a test-only Gradle entry."
+            exit 1
+          fi
+
+      - name: Scan OpenMedKit lockfiles
+        run: |
+          # Raw Trivy reports stay in the runner temp directory. Only the gate
+          # summary (package names, versions and advisory identifiers) is uploaded.
+          raw="$RUNNER_TEMP/kit-lockfile-scans"
+          mkdir -p "$raw" kit-lockfile-reports
+          uv run --no-sync python scripts/security/gradle_lockfile_view.py \
+            --source android \
+            --output "$raw/android-release-runtime"
+          scan() {
+            local name="$1" target="$2"
+            shift 2
+            trivy fs \
+              --scanners vuln \
+              --pkg-types library \
+              --format json \
+              --output "$raw/trivy-$name.json" \
+              "$@" \
+              "$target"
+          }
+          scan swiftpm-root Package.resolved
+          scan swiftpm-demos swift
+          # The React Native parity example is a private test app that never
+          # ships in a kit artifact; see docs/supply-chain/vulnerability-scanning.md.
+          scan js js --skip-dirs "**/openmedkit-react-native/example"
+          scan clients clients
+          scan android "$raw/android-release-runtime"
+          {
+            echo "### OpenMedKit lockfiles scanned"
+            echo
+            echo "| Surface | Lockfiles parsed |"
+            echo "| --- | ---: |"
+            for report in "$raw"/trivy-*.json; do
+              surface="$(basename "$report" .json)"
+              count="$(jq '[.Results[]? | select(.Class == "lang-pkgs")] | length' "$report")"
+              echo "| ${surface#trivy-} | $count |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce OpenMedKit lockfile gate
+        run: |
+          raw="$RUNNER_TEMP/kit-lockfile-scans"
+          uv run --no-sync python scripts/security/vulnerability_scan_gate.py \
+            --report "$raw/trivy-swiftpm-root.json" \
+            --report "$raw/trivy-swiftpm-demos.json" \
+            --report "$raw/trivy-js.json" \
+            --report "$raw/trivy-clients.json" \
+            --report "$raw/trivy-android.json" \
+            --allowlist deploy/security/cve-allowlist.yaml \
+            --output kit-lockfile-reports/kit-lockfile-scan-summary.json
+
+      - name: Upload OpenMedKit lockfile scan summaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: always()
+        with:
+          name: kit-lockfile-scan-summaries
+          path: kit-lockfile-reports/

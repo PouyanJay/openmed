@@ -58,6 +58,53 @@ The default inspection exit status is 0 even when a regression is reported.
 `--fail-on-regression` returns 1 for regression or missing evidence; invalid,
 empty, mismatched or over-8-MiB reports return 2. All commands support `--json`.
 
+## Biomedical NER native scoring
+
+The biomedical NER runner keeps canonical character-span scoring by default
+(`scoring_protocol: canonical_char_span`). To reproduce a corpus-native
+entity-level convention, opt in to `label_space="native"` and supply a
+model-label translation for that model when necessary:
+
+```python
+from openmed.eval.datasets import (
+    load_biomedical_ner_fixtures,
+    run_biomedical_ner_benchmark,
+)
+
+fixtures = load_biomedical_ner_fixtures(path, include_token_offsets=True)
+report = run_biomedical_ner_benchmark(
+    fixtures,  # caller-supplied corpus fixtures
+    model_name="local-biomedical-model",
+    runner=runner,  # returns spans with the model's original labels
+    label_space="native",
+    model_label_map={"MODEL_PROTEIN": "protein", "MODEL_DNA": "DNA"},
+)
+```
+
+Native mode requires an explicitly supplied runner that returns original
+model entity boundaries and labels. It does not use the default PII runner,
+whose semantic merging may change model spans or labels.
+The native report declares `scoring_protocol: native_entity_f1` and binds the
+exact fixture set with `fixture_set_sha256`. Its
+`entity_f1` and `entity_f1_by_label` contain micro and per-type precision,
+recall, F1 and entity counts, including per-corpus slices. Native gold labels
+come from the loader's preserved `source_label`, not OpenMed's canonical
+mapping. Model maps are case-sensitive and must cover emitted labels when
+supplied; unknown native labels fail rather than being silently collapsed.
+The report records a digest of a supplied model label map.
+For token-tag corpora, both predicted endpoints must align with original
+source-token boundaries. Native runs load these offsets automatically when
+fixtures are loaded by the runner. Supply `include_token_offsets=True` when
+loading fixtures separately; the default loader retains its existing metadata
+and fixture fingerprint. A partial-token prediction is a false positive,
+not snapped to the source token. BigBIO fixtures use exact character/entity
+boundaries. Matches require identical endpoints and native label within the
+same fixture, and duplicates count separately. Reports contain aggregate
+counts and controlled labels, not mention text. The canonical report adds only the explicit scoring-protocol metadata; its
+existing metric values and keys are unchanged; the native protocol's metrics are not
+interchangeable with character-span metrics or an independently qualified
+published claim.
+
 ## Chinese clinical NER
 
 The `chinese-clinical-ner` suite ships a tiny synthetic CMeEE-shaped fixture

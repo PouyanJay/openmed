@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from openmed.core.audit import stable_hash
 from openmed.core.labels import (
     CANONICAL_LABELS,
     CONDITION,
@@ -27,9 +28,14 @@ from openmed.core.labels import (
     OTHER,
     normalize_label,
 )
+from openmed.eval.cache import hash_fixture_set
 from openmed.eval.datasets.licenses import DatasetLicense, license_for
-from openmed.eval.harness import BenchmarkFixture, ModelRunner, run_benchmark
-from openmed.eval.metrics import EvalSpan
+from openmed.eval.harness import (
+    BenchmarkFixture,
+    ModelRunner,
+    run_benchmark,
+)
+from openmed.eval.metrics import EvalSpan, F1Metrics
 from openmed.eval.report import BenchmarkReport
 
 BIOMEDICAL_NER = "biomedical-ner"
@@ -312,12 +318,18 @@ def load_biomedical_ner_corpus(
     cache_dir: str | Path | None = None,
     rows_loader: RowsLoader | None = None,
     split: str = DEFAULT_SPLIT,
+    include_token_offsets: bool = False,
 ) -> BiomedicalNerCorpus:
-    """Load one public biomedical NER corpus into normalized records."""
+    """Load normalized records, optionally retaining source token boundaries."""
     source = source_for(corpus)
     if path is not None:
         source_path = _resolve_local_source(path, corpus)
-        records = _records_from_local_source(source, source_path, split=split)
+        records = _records_from_local_source(
+            source,
+            source_path,
+            split=split,
+            include_token_offsets=include_token_offsets,
+        )
         return BiomedicalNerCorpus(
             corpus=corpus,
             records=tuple(records),
@@ -332,6 +344,7 @@ def load_biomedical_ner_corpus(
         rows,
         split=split,
         source_path=source.source_url,
+        include_token_offsets=include_token_offsets,
     )
     return BiomedicalNerCorpus(
         corpus=corpus,
@@ -349,8 +362,9 @@ def load_biomedical_ner_fixtures(
     rows_loader: RowsLoader | None = None,
     split: str = DEFAULT_SPLIT,
     task: str = "ner",
+    include_token_offsets: bool = False,
 ) -> list[BenchmarkFixture]:
-    """Load all configured biomedical NER corpora as benchmark fixtures."""
+    """Load fixtures; opt in to source-token offsets for native scoring."""
     normalized_task = task.strip().lower()
     if normalized_task != "ner":
         raise ValueError("biomedical-ner only supports task='ner'")
@@ -363,6 +377,7 @@ def load_biomedical_ner_fixtures(
                 cache_dir=cache_dir,
                 rows_loader=rows_loader,
                 split=split,
+                include_token_offsets=include_token_offsets,
             ).to_benchmark_fixtures()
         )
     return fixtures
@@ -374,13 +389,22 @@ def records_from_rows(
     *,
     split: str = DEFAULT_SPLIT,
     source_path: str = "<memory>",
+    include_token_offsets: bool = False,
 ) -> tuple[BiomedicalNerRecord, ...]:
     """Build normalized records from BigBIO or token-classification rows."""
     source = source_for(corpus)
     records: list[BiomedicalNerRecord] = []
     for index, row in enumerate(rows):
         if _is_token_tag_row(row):
-            records.append(_record_from_token_tag_row(source, row, index, split=split))
+            records.append(
+                _record_from_token_tag_row(
+                    source,
+                    row,
+                    index,
+                    split=split,
+                    include_token_offsets=include_token_offsets,
+                )
+            )
         else:
             records.append(
                 _record_from_bigbio_row(
@@ -406,8 +430,37 @@ def run_biomedical_ner_benchmark(
     cache_dir: str | Path | None = None,
     rows_loader: RowsLoader | None = None,
     split: str = DEFAULT_SPLIT,
+    label_space: str = "canonical",
+    model_label_map: Mapping[str, str] | None = None,
 ) -> BenchmarkReport:
-    """Run the suite and attach exact/relaxed F1 slices for each corpus."""
+    """Run canonical character-span F1 or opt-in native entity F1.
+
+    Args:
+        fixtures: Existing biomedical fixtures, or load them on demand.
+        model_name: Model identifier recorded in the report.
+        device: Device identifier recorded in the report.
+        runner: Entity-span runner. Native mode requires a runner preserving
+            the original model entities and labels.
+        generated_at: Optional report timestamp.
+        metadata: Additional report metadata.
+        path: Local corpus export, when loading fixtures.
+        cache_dir: Dataset cache directory, when loading fixtures.
+        rows_loader: Optional caller-provided row loader.
+        split: Dataset split.
+        label_space: ``canonical`` (default) or ``native``.
+        model_label_map: Exact model-label to corpus-label translation for this
+            model. If omitted, native model labels must already match the corpus
+            labels. A supplied map must cover all emitted model labels.
+    """
+    if label_space not in {"canonical", "native"}:
+        raise ValueError("unsupported biomedical NER label_space")
+    if label_space == "canonical" and model_label_map is not None:
+        raise ValueError("model_label_map requires native label_space")
+    if label_space == "native" and runner is None:
+        # The default PII runner can merge and resolve model labels and spans;
+        # then native corpus entities cannot be reconstructed reliably.
+        raise ValueError("native label_space requires a source-label-preserving runner")
+
     suite_fixtures = list(
         fixtures
         if fixtures is not None
@@ -416,10 +469,25 @@ def run_biomedical_ner_benchmark(
             cache_dir=cache_dir,
             rows_loader=rows_loader,
             split=split,
+            include_token_offsets=label_space == "native",
         )
     )
     report_metadata = biomedical_ner_suite_metadata(split=split)
     report_metadata.update(dict(metadata or {}))
+    report_metadata["scoring_protocol"] = (
+        "native_entity_f1" if label_space == "native" else "canonical_char_span"
+    )
+    if label_space == "native":
+        assert runner is not None
+        return _run_native_entity_benchmark(
+            suite_fixtures,
+            model_name=model_name,
+            device=device,
+            runner=runner,
+            generated_at=generated_at,
+            metadata=report_metadata,
+            model_label_map=model_label_map,
+        )
     report = run_benchmark(
         suite_fixtures,
         suite=BIOMEDICAL_NER,
@@ -445,6 +513,238 @@ def run_biomedical_ner_benchmark(
         metrics=metrics,
         generated_at=report.generated_at,
         metadata=report.metadata,
+    )
+
+
+# Each native tally is (matched entities, predicted entities, gold entities).
+_NativeCounts = tuple[int, int, int]
+_NativeKey = tuple[int, int, str]
+
+
+def _native_label(value: Any, corpus: str) -> str:
+    # The reviewed source descriptor bounds report labels; never include raw
+    # unrecognised model labels in the report or exception.
+    if (
+        not isinstance(value, str)
+        or _label_key(value) not in source_for(corpus).label_mapping
+    ):
+        raise ValueError("native label is not registered for the biomedical corpus")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,63}", value) or re.match(
+        r"^[BIES]-", value, flags=re.IGNORECASE
+    ):
+        raise ValueError("native label is not a valid biomedical label code")
+    return value
+
+
+def _native_offsets(span: Any, text: str) -> tuple[int, int]:
+    start = (
+        span.get("start") if isinstance(span, Mapping) else getattr(span, "start", None)
+    )
+    end = span.get("end") if isinstance(span, Mapping) else getattr(span, "end", None)
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not 0 <= start < end <= len(text)
+    ):
+        raise ValueError("native entity requires valid half-open character offsets")
+    return start, end
+
+
+def _native_prediction_label(span: Any) -> str:
+    def read(key: str) -> Any:
+        return span.get(key) if isinstance(span, Mapping) else getattr(span, key, None)
+
+    metadata = read("metadata") or {}
+    if isinstance(metadata, Mapping):
+        raw = metadata.get("source_label") or metadata.get("raw_label")
+        if isinstance(raw, str) and raw:
+            return raw
+    for key in (
+        "source_label",
+        "raw_label",
+        "label",
+        "entity_type",
+        "entity_group",
+        "entity",
+    ):
+        raw = read(key)
+        if isinstance(raw, str) and raw:
+            return raw
+    raise ValueError("native entity prediction must preserve its model label")
+
+
+def _token_boundaries(fixture: BenchmarkFixture) -> tuple[set[int], set[int]] | None:
+    if fixture.metadata.get("loader_kind") != "token_tags":
+        return None
+    offsets = fixture.metadata.get("token_offsets")
+    if not isinstance(offsets, (tuple, list)):
+        raise ValueError("native token-tag fixture requires source token offsets")
+    starts: set[int] = set()
+    ends: set[int] = set()
+    previous_end = 0
+    for pair in offsets:
+        if (
+            not isinstance(pair, (tuple, list))
+            or len(pair) != 2
+            or any(type(value) is not int for value in pair)
+        ):
+            raise ValueError("invalid source token offsets")
+        start, end = pair
+        if not previous_end <= start < end <= len(fixture.text):
+            raise ValueError("invalid source token offsets")
+        starts.add(start)
+        ends.add(end)
+        previous_end = end
+    return starts, ends
+
+
+def _native_fixture_counts(
+    fixture: BenchmarkFixture,
+    predictions: Iterable[Any],
+    *,
+    corpus: str,
+    model_label_map: Mapping[str, str] | None,
+) -> dict[str, _NativeCounts]:
+    boundaries = _token_boundaries(fixture)
+    gold: Counter[_NativeKey] = Counter()
+    predicted: Counter[_NativeKey] = Counter()
+    misaligned: Counter[str] = Counter()
+    for span in fixture.gold_spans:
+        start, end = _native_offsets(span, fixture.text)
+        label = _native_label(span.metadata.get("source_label"), corpus)
+        if boundaries and (start not in boundaries[0] or end not in boundaries[1]):
+            raise ValueError("native gold entity is not source-token aligned")
+        gold[start, end, label] += 1
+    for span in predictions:
+        start, end = _native_offsets(span, fixture.text)
+        model_label = _native_prediction_label(span)
+        if model_label_map is not None:
+            if model_label not in model_label_map:
+                raise ValueError("model_label_map is missing an emitted model label")
+            model_label = model_label_map[model_label]
+        label = _native_label(model_label, corpus)
+        # A partial token is a false positive, never snapped to a token boundary
+        # or discarded. Matching aligned half-open offsets is equivalent to
+        # matching the first and last source-token indices.
+        if boundaries and (start not in boundaries[0] or end not in boundaries[1]):
+            misaligned[label] += 1
+        else:
+            predicted[start, end, label] += 1
+    matches = gold & predicted
+    by_label: dict[str, _NativeCounts] = {}
+    for label in sorted({key[2] for key in gold | predicted} | misaligned.keys()):
+        by_label[label] = (
+            sum(count for key, count in matches.items() if key[2] == label),
+            sum(count for key, count in predicted.items() if key[2] == label)
+            + misaligned[label],
+            sum(count for key, count in gold.items() if key[2] == label),
+        )
+    return by_label
+
+
+def _sum_native_counts(rows: Iterable[_NativeCounts]) -> _NativeCounts:
+    matched = predicted = gold = 0
+    for tp, pred_count, gold_count in rows:
+        matched += tp
+        predicted += pred_count
+        gold += gold_count
+    return matched, predicted, gold
+
+
+def _native_f1(counts: _NativeCounts) -> dict[str, float | int]:
+    tp, predicted, gold = counts
+    precision = tp / predicted if predicted else 1.0
+    recall = tp / gold if gold else 1.0
+    return F1Metrics(
+        precision=precision,
+        recall=recall,
+        f1=2 * precision * recall / (precision + recall) if precision + recall else 0.0,
+        true_positives=tp,
+        false_positives=predicted - tp,
+        false_negatives=gold - tp,
+    ).to_dict()
+
+
+def _native_metrics(rows: Mapping[str, Sequence[_NativeCounts]]) -> dict[str, Any]:
+    totals = {
+        label: _sum_native_counts(counts) for label, counts in sorted(rows.items())
+    }
+    return {
+        "entity_f1": _native_f1(_sum_native_counts(totals.values())),
+        "entity_f1_by_label": {
+            label: _native_f1(counts) for label, counts in totals.items()
+        },
+    }
+
+
+def _run_native_entity_benchmark(
+    fixtures: Sequence[BenchmarkFixture],
+    *,
+    model_name: str,
+    device: str,
+    runner: ModelRunner,
+    generated_at: str | None,
+    metadata: dict[str, Any],
+    model_label_map: Mapping[str, str] | None,
+) -> BenchmarkReport:
+    fixture_ids = [fixture.fixture_id for fixture in fixtures]
+    if len(set(fixture_ids)) != len(fixture_ids):
+        raise ValueError("duplicate native benchmark fixture IDs")
+    metadata.pop("model_label_map_sha256", None)
+    if model_label_map is not None:
+        if not isinstance(model_label_map, Mapping) or any(
+            not isinstance(key, str)
+            or not key
+            or not isinstance(value, str)
+            or not value
+            for key, value in model_label_map.items()
+        ):
+            raise ValueError("model_label_map requires non-empty string labels")
+        model_label_map = dict(model_label_map)
+        metadata["model_label_map_sha256"] = stable_hash(model_label_map)
+    metadata["fixture_set_sha256"] = "sha256:" + hash_fixture_set(fixtures)
+    all_rows: dict[str, list[_NativeCounts]] = defaultdict(list)
+    per_corpus: dict[str, dict[str, list[_NativeCounts]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    fixture_counts: Counter[str] = Counter()
+    gold_counts: Counter[str] = Counter()
+    for fixture in fixtures:
+        corpus = str(fixture.metadata.get("dataset") or "")
+        if corpus not in BIOMEDICAL_NER_SOURCES:
+            raise ValueError(
+                "native benchmark fixture requires a known biomedical corpus"
+            )
+        fixture_counts[corpus] += 1
+        gold_counts[corpus] += len(fixture.gold_spans)
+        rows = _native_fixture_counts(
+            fixture,
+            runner(fixture, model_name, device),
+            corpus=corpus,
+            model_label_map=model_label_map,
+        )
+        for label, counts in rows.items():
+            all_rows[label].append(counts)
+            per_corpus[corpus][label].append(counts)
+    metrics = _native_metrics(all_rows)
+    metrics["per_corpus"] = {
+        corpus: {
+            **_native_metrics(per_corpus[corpus]),
+            "fixture_count": fixture_counts[corpus],
+            "span_count": gold_counts[corpus],
+        }
+        for corpus in BIOMEDICAL_NER_CORPORA
+        if corpus in fixture_counts
+    }
+    metadata["fixture_ids"] = fixture_ids
+    return BenchmarkReport(
+        suite=BIOMEDICAL_NER,
+        model_name=model_name,
+        device=device,
+        fixture_count=len(fixtures),
+        metrics=metrics,
+        generated_at=generated_at,
+        metadata=metadata,
     )
 
 
@@ -489,12 +789,23 @@ def _records_from_local_source(
     path: Path,
     *,
     split: str,
+    include_token_offsets: bool,
 ) -> tuple[BiomedicalNerRecord, ...]:
     suffix = path.suffix.lower()
     if suffix in {".conll", ".iob", ".bio", ".txt"}:
-        return tuple(_records_from_conll(path, source, split=split))
+        return tuple(
+            _records_from_conll(
+                path, source, split=split, include_token_offsets=include_token_offsets
+            )
+        )
     rows = _load_mapping_rows(path)
-    return records_from_rows(source.corpus, rows, split=split, source_path=str(path))
+    return records_from_rows(
+        source.corpus,
+        rows,
+        split=split,
+        source_path=str(path),
+        include_token_offsets=include_token_offsets,
+    )
 
 
 def _load_hf_rows(
@@ -602,6 +913,7 @@ def _record_from_token_tag_row(
     index: int,
     *,
     split: str,
+    include_token_offsets: bool,
 ) -> BiomedicalNerRecord:
     tokens = [str(token) for token in row.get("tokens") or []]
     tags = list(row.get("ner_tags") or row.get("tags") or row.get("labels") or [])
@@ -627,6 +939,9 @@ def _record_from_token_tag_row(
         split=split,
         metadata={
             "loader_kind": "token_tags",
+            **(
+                {"token_offsets": tuple(token_offsets)} if include_token_offsets else {}
+            ),
             "source_record_id": str(row.get("id") or ""),
         },
     )
@@ -685,6 +1000,7 @@ def _records_from_conll(
     source: BiomedicalNerSource,
     *,
     split: str,
+    include_token_offsets: bool,
 ) -> list[BiomedicalNerRecord]:
     rows: list[dict[str, Any]] = []
     tokens: list[str] = []
@@ -717,7 +1033,9 @@ def _records_from_conll(
     flush()
 
     return [
-        _record_from_token_tag_row(source, row, index, split=split)
+        _record_from_token_tag_row(
+            source, row, index, split=split, include_token_offsets=include_token_offsets
+        )
         for index, row in enumerate(rows)
     ]
 

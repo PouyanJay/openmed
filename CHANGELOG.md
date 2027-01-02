@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add an opt-in, offline sequential PSI detector with per-family CUSUM,
+  consecutive-window confirmation, deterministic checkpoint replay, explicit
+  rebaselining and an aggregate-only retrain-trigger projection (#4475).
+
 ## [4.3.0] - 2026-12-29
 
 OpenMed 4.3 is the long-term-support line for regulated deployments that pin

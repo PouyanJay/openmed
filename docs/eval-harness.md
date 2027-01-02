@@ -611,3 +611,60 @@ map to present. The report flags conditional as a class these rules cannot emit.
 Macro F1 averages the six classes with zero for an undefined class F1. Confusion
 cells and class rows below their declared support are suppressed. The report
 includes the OpenMed version, cue lexicon digest and mapping version.
+
+## Monitoring sustained production drift
+
+The opt-in `openmed.eval.drift_sequence` detector consumes existing
+`compute_drift_report` outputs in observation order, under one committed
+reference window. It does not change per-window PSI or the existing retraining
+decision policy. For every family it updates a one-sided cumulative sum:
+
+```text
+S(t) = max(0, S(t-1) + PSI(t) - reference_mean - slack)
+```
+
+A family must accumulate at least the declared decision threshold and have
+positive increments for at least two consecutive observations (or more if
+configured) to report sustained drift. Even a large isolated spike therefore
+cannot produce a sustained trigger. The reference mean, slack and threshold are
+caller-supplied policy values in PSI units, shared by the independently tracked
+families; the detector does not calibrate them.
+
+```python
+from openmed.eval.drift_monitor import compute_drift_report
+from openmed.eval.drift_sequence import DriftSequencePolicy, DriftSequenceState
+from openmed.eval.retrain_trigger import candidate_signals_from_artifacts
+
+# Example policy; configure it for the intended observation cadence.
+policy = DriftSequencePolicy(
+    reference_mean=0.0,
+    slack=0.01,
+    decision_threshold=0.08,
+)
+state = DriftSequenceState(policy, reference_window.window_id)
+report = compute_drift_report(reference_window, observation_window, local_only=True)
+state, signal = state.advance(report)
+checkpoint = state.to_json()
+restored = DriftSequenceState.from_json(checkpoint)
+candidate = candidate_signals_from_artifacts(
+    "synthetic-family", "synthetic-tier", drift_signal=signal
+)
+```
+
+The checkpoint stores the explicit policy, opaque reference and observation
+IDs, cumulative sums at full precision, consecutive-window counts, and a
+controlled reset reason. Use the same ordered observations and checkpoint to
+replay the sequence offline. Duplicate observations and implicit changes to
+the reference are rejected. On an explicit rebaseline event call
+`state.rebaseline(new_reference_window_id)` to start again with zero sums and
+empty observation history.
+
+The distinct sequence trigger schema is compatible with `DriftTriggerSignal`:
+its divergence map and maximum are cumulative sums for confirmed families
+(zero for families without consecutive-window confirmation). Because the
+existing trigger scorer reads the divergence-to-threshold ratio, this
+projection prevents an isolated spike from bypassing the sustained check. The
+checkpoint still preserves unfiltered cumulative sums; no individual label is
+inferred from combined family evidence. Neither state nor signal contains raw
+text, histogram contents, records or model inputs. Drift detection supplies
+evidence only; it never trains, promotes, rolls back or takes clinical action.
